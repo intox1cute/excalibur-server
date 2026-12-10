@@ -25,6 +25,19 @@ class Access:
                 discord_id TEXT PRIMARY KEY, avatar TEXT
             )""")
 
+            db.execute("""CREATE TABLE IF NOT EXISTS launcher_devices (
+                discord_id TEXT PRIMARY KEY, device TEXT UNIQUE NOT NULL
+            )""")
+
+    def bind_device(self, identity: str, device: str):
+        if len(device) != 64 or any(c not in "0123456789abcdef" for c in device):
+            raise PermissionError
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR IGNORE INTO launcher_devices VALUES (?, ?)", (identity, device))
+            if not db.execute("SELECT 1 FROM launcher_devices WHERE discord_id=? AND device=?",
+                              (identity, device)).fetchone():
+                raise PermissionError
+
     def approved(self, identity: str) -> bool:
         return self.role(identity) is not None
 

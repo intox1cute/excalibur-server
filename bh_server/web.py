@@ -132,6 +132,7 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
             if not account or not account.get("discord_id"):
                 return self._json(401, {"error": "sign in with Discord"})
             try:
+                access.bind_device(str(account["discord_id"]), self.headers.get("X-Excalibur-Device", ""))
                 if path == "/api/access/game-ticket" and action:
                     result = {"token": access.issue_ticket(str(account["discord_id"]))}
                 elif action:
@@ -367,6 +368,12 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
                 with desktop_lock:
                     purge_desktop(time.monotonic())
                     result = desktop_tokens.pop(challenge, None)
+                if result:
+                    account = store.account_for_token(result[0])
+                    try:
+                        access.bind_device(str(account["discord_id"]), self.headers.get("X-Excalibur-Device", ""))
+                    except PermissionError:
+                        return self._json(403, {"error": "device binding conflict"})
                 return self._json(200, {"token": result[0]}) if result else self._json(202, {"status": "waiting"})
             if url.path in ("/api/access/players", "/api/access/game-ticket"):
                 return self._access_request(url.path, action=True)
