@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import gamedata, stats
 from .bits import BitReader, BitWriter
-from .frame import Packet
+from .frame import V1102, Packet
 from .playlists import BY_ID
 
 LIST, REROLL = 2800, 139
@@ -248,15 +248,22 @@ class Missions:
 
     def packet(self, player_id: int, since_login: float) -> Packet:
         day, rows = self.today(player_id)
-        w = BitWriter().uint(0)
-        for _, mission, progress, state in rows:
-            w.bool(True).uint(mission).small(state).small(min(progress, MAX_PROGRESS)).uint(0)
+        entries = [(mission, progress, state) for _, mission, progress, state in rows]
         for source in self.extra:
-            for mission, progress, state in source(player_id):
-                w.bool(True).uint(mission).small(state).small(min(progress, MAX_PROGRESS)).uint(0)
+            entries += list(source(player_id))
         refresh = max(1, int(since_login + next_day_at(self.clock()) - self.clock()))
-        w.bool(False).bool(False).bool(bool(rows) and self.reroll_left(player_id, day)).bool(False).uint(refresh).bool(False)
-        return Packet(LIST, w.bytes())
+        reroll = bool(rows) and self.reroll_left(player_id, day)
+
+        def body(v1102: bool) -> bytes:
+            w = BitWriter() if v1102 else BitWriter().uint(0)
+            for mission, progress, state in entries:
+                w.bool(True).uint(mission).small(state).small(min(progress, MAX_PROGRESS)).uint(0)
+                if v1102:
+                    w.bool(False)
+            w.bool(False).bool(False).bool(reroll).bool(False).uint(refresh).bool(False)
+            return w.bytes()
+
+        return Packet(LIST, body(False)).since(V1102, Packet(LIST, body(True)))
 
 
 def progress_wins(players: list[dict], bots: list[dict] = ()) -> set[int]:

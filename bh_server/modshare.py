@@ -29,7 +29,8 @@ KEY_LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 VISIBILITIES = ("private", "review", "public", "rejected")
 
 TEXT = {"json", "xml", "txt", "csv", "md", "lang"}
-KINDS = TEXT | {"png", "jpg", "jpeg", "swf", "mp3", "ogg", "wav", "bnk", "bin"}
+KINDS = TEXT | {"png", "jpg", "jpeg", "swf", "mp3", "ogg", "wav", "bnk", "bin", "anm"}
+MAX_ANM = 64 << 20
 
 
 def entry_key(entry: str) -> str:
@@ -123,7 +124,54 @@ def kind_problem(path: str, data: bytes) -> str | None:
         return f"{path}: not a WAV"
     if ext == "bnk" and not data.startswith(b"BKHD"):
         return f"{path}: not a sound bank"
+    if ext == "anm":
+        why = anm_problem(data)
+        return f"{path}: {why}" if why else None
     return None
+
+
+def anm_problem(data: bytes) -> str | None:
+    try:
+        inflate = zlib.decompressobj()
+        body = inflate.decompress(data[4:], MAX_ANM + 1)
+    except zlib.error:
+        return "not an animation file"
+    if len(data) < 6 or len(body) > MAX_ANM or inflate.unconsumed_tail or not inflate.eof:
+        return "not an animation file"
+    at = 0
+
+    def take(fmt: str):
+        nonlocal at
+        v = struct.unpack_from(fmt, body, at)
+        at += struct.calcsize(fmt)
+        return v[0]
+
+    def text() -> None:
+        nonlocal at
+        n = take("<H")
+        at += n
+        if at > len(body):
+            raise struct.error("past the end")
+
+    try:
+        while take("<?"):
+            text()
+            text()
+            text()
+            for _ in range(take("<I")):
+                text()
+                take("<I")
+                for _ in range(5):
+                    take("<I")
+                n = take("<I")
+                at += 4 * n
+                n = take("<I")
+                at += n
+                if at > len(body):
+                    raise struct.error("past the end")
+    except struct.error:
+        return "not an animation file"
+    return None if at == len(body) else "not an animation file"
 
 
 def check(entry: str, package: bytes) -> str | None:

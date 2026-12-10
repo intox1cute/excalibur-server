@@ -4,10 +4,12 @@ from dataclasses import dataclass, field
 import struct
 
 HAS_EXTRA = 0x8000
-V1011, V1100, V1101 = "10.11", "11.00", "11.01"
+V1011, V1100, V1101, V1102 = "10.11", "11.00", "11.01", "11.02"
 
 
 def client_version(a: int) -> str:
+    if a >= 1102000000:
+        return V1102
     if a >= 1101000000:
         return V1101
     return V1100 if a >= 1100000000 else V1011
