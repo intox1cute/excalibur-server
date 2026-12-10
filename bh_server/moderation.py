@@ -28,6 +28,9 @@ def admin_ids(cfg: dict | None) -> set[str]:
 
 def is_admin(session) -> bool:
     account = getattr(session, "account", None)
+    access = getattr(session, "access", None)
+    if access is not None:
+        return bool(account and access.role(str(account.get("discord_id"))) == "owner")
     return bool(account and str(account.get("discord_id")) in admin_ids(getattr(session, "cfg", None)))
 
 

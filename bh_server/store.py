@@ -240,6 +240,17 @@ class Store:
         with self.db:
             return self.db.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash(token),)).rowcount > 0
 
+    def account_for_discord(self, discord_id: str) -> dict | None:
+        row = self.db.execute("SELECT id FROM accounts WHERE discord_id = ?", (discord_id,)).fetchone()
+        return self.account(row["id"]) if row else None
+
+    def discord_player_names(self) -> dict[str, str]:
+        rows = self.db.execute("""SELECT a.discord_id, p.name
+            FROM accounts a JOIN players p ON p.id = (
+                SELECT id FROM players WHERE account_id = a.id ORDER BY id LIMIT 1
+            )""")
+        return {str(row["discord_id"]): row["name"] for row in rows}
+
     def account(self, account_id: int) -> dict | None:
         a = self.db.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if a is None:

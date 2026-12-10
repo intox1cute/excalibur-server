@@ -147,10 +147,11 @@ def read_companion(payload: bytes) -> tuple[str, str]:
 class Session:
 
     def __init__(self, send, log, challenge: str | None = None, store=None, salt: bytes = b"", rooms: Rooms | None = None,
-                 cfg: dict | None = None, logins=None, whitelist: Whitelist | None = None):
+                 cfg: dict | None = None, logins=None, whitelist: Whitelist | None = None, access=None):
         self.send, self.log, self.store, self.salt = self._with_colours(send), log, store, salt
         self.cfg, self.logins = cfg or {}, logins
         self.whitelist = whitelist if whitelist is not None else Whitelist(self.cfg)
+        self.access = access
         self._noticed = 0.0
         self.account: dict | None = None
         self.player: dict | None = None
@@ -323,6 +324,23 @@ class Session:
     def on_packet(self, p: Packet) -> None:
         if self.superseded:
             return
+        if self.access is not None:
+            if p.type == LINK_TOKEN:
+                if self.account is None:
+                    token = BitReader(p.payload).string()
+                    identity = self.access.consume_ticket(token)
+                    self.account = self.store.account_for_discord(identity) if identity else None
+                return
+            if p.type not in (HELLO, VERSION, KEEPALIVE, COMPANION):
+                if not self.account or not self.access.approved(str(self.account["discord_id"])):
+                    self.notice("Sign in through Excalibur and get approved to play on this server.")
+                    if hasattr(self, "close"):
+                        self.close()
+                    self.superseded = True
+                    return
+                if p.type == LOGIN_START:
+                    self.send(packet(LOGIN_LINK, BitWriter().bool(False).string("Use Discord sign-in in the Excalibur launcher.")))
+                    return
         if p.type == COMPANION:
             return self.become_companion(p.payload)
         if self.companion and p.type in COMPANION_REFUSED:
@@ -401,7 +419,9 @@ class Session:
                          f"Steam ticket {l['ticket_len']} bytes (ignored), {l['rest_bits']} more bits"
                          + (f", resume {l['resume']}" if "resume" in l else ""))
                 self.no_persona = not usable_persona(l["persona_id"])
-                if not self.no_persona:
+                if self.access is not None:
+                    key = account_player_key(self.account["id"])
+                elif not self.no_persona:
                     key = player_key(self.salt, l["persona_id"])
                 elif self.account:
                     key = account_player_key(self.account["id"])
@@ -417,6 +437,12 @@ class Session:
                     self.player = mine or self.store.player(key)
                     owner = self.player["account_id"]
                     if owner and (not self.account or self.account["id"] != owner):
+                        if self.access is not None:
+                            self.player = None
+                            self.notice("This player belongs to another Discord account.")
+                            if hasattr(self, "close"):
+                                self.close()
+                            return
                         self.log(f"login names player {self.player['id']}, which belongs to account {owner}; this "
                                  + ("connection is account " + str(self.account["id"]) if self.account else "connection isn't signed in")
                                  + ": playing as a guest instead")

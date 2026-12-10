@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from functools import lru_cache
+import re
 import urllib.parse
 import urllib.request
 
@@ -8,6 +10,33 @@ AUTHORIZE = "https://discord.com/oauth2/authorize"
 TOKEN = "https://discord.com/api/oauth2/token"
 ME = "https://discord.com/api/users/@me"
 GUILDS = "https://discord.com/api/users/@me/guilds"
+
+
+def avatar_for_user(identity: str, bot_token: str) -> dict:
+    if not re.fullmatch(r"[0-9]{1,20}", identity):
+        raise ValueError("Invalid Discord ID")
+    request = urllib.request.Request(f"https://discord.com/api/v10/users/{identity}", headers={
+        "Authorization": f"Bot {bot_token}", "User-Agent": "Excalibur/1.0"})
+    with urllib.request.urlopen(request, timeout=4) as response:
+        profile = json.load(response)
+    if profile.get("id") != identity or "avatar" not in profile:
+        raise ValueError("Invalid Discord profile")
+    return {"avatar": profile["avatar"]}
+
+
+@lru_cache(maxsize=256)
+def avatar_png(identity: str, avatar: str | None) -> bytes:
+    if not re.fullmatch(r"[0-9]{1,20}", identity):
+        raise ValueError("Invalid Discord ID")
+    path = (f"avatars/{identity}/{avatar}.png?size=64"
+            if avatar and re.fullmatch(r"(?:a_)?[0-9a-f]{32}", avatar)
+            else f"embed/avatars/{(int(identity) >> 22) % 6}.png")
+    request = urllib.request.Request(f"https://cdn.discordapp.com/{path}", headers={"User-Agent": "Excalibur/1.0"})
+    with urllib.request.urlopen(request, timeout=6) as response:
+        data = response.read(131073)
+    if len(data) > 131072 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise OSError("Invalid Discord avatar")
+    return data
 
 
 def wants_guilds(cfg: dict) -> bool:
@@ -80,6 +109,7 @@ def user_for_code(code: str, client_id: str, client_secret: str, redirect_uri: s
                              "code": code, "redirect_uri": redirect_uri}, opener)
     me = _get_json(ME, tok["access_token"], opener)
     user = {"id": str(me["id"]), "name": me.get("global_name") or me.get("username") or str(me["id"])}
+    user["avatar"] = me.get("avatar")
     if guilds and "guilds" in str(tok.get("scope", "")).split():
         try:
             user["guilds"] = [str(g["id"]) for g in _get_json(GUILDS, tok["access_token"], opener)][:500]

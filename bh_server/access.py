@@ -1,0 +1,107 @@
+"""Shared launcher admission and roles, keyed by verified Discord identity."""
+
+import sqlite3
+import hashlib
+import secrets
+import time
+from contextlib import closing
+from pathlib import Path
+
+
+class Access:
+    def __init__(self, path: Path, owner: str):
+        self.path = path
+        self.owner = owner
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self.connect()) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS admission (
+                discord_id TEXT PRIMARY KEY, discord_name TEXT NOT NULL,
+                requested_at INTEGER NOT NULL, status TEXT NOT NULL, role TEXT NOT NULL
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS game_tickets (
+                digest TEXT PRIMARY KEY, discord_id TEXT NOT NULL, expires INTEGER NOT NULL
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS discord_profiles (
+                discord_id TEXT PRIMARY KEY, avatar TEXT
+            )""")
+
+    def approved(self, identity: str) -> bool:
+        return self.role(identity) is not None
+
+    def role(self, identity: str) -> str | None:
+        if identity == self.owner:
+            return "owner"
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT role FROM admission WHERE discord_id = ? AND status = 'approved'", (identity,)).fetchone()
+        return row["role"] if row else None
+
+    def issue_ticket(self, identity: str) -> str:
+        if not self.approved(identity):
+            raise PermissionError
+        ticket = "game." + secrets.token_urlsafe(32)
+        now = int(time.time())
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM game_tickets WHERE expires <= ?", (now,))
+            db.execute("INSERT INTO game_tickets VALUES (?, ?, ?)",
+                       (hashlib.sha256(ticket.encode()).hexdigest(), identity, now + 180))
+        return ticket
+
+    def consume_ticket(self, ticket: str) -> str | None:
+        if not ticket.startswith("game.") or len(ticket) != 48:
+            return None
+        with closing(self.connect()) as db, db:
+            row = db.execute("DELETE FROM game_tickets WHERE digest = ? AND expires > ? RETURNING discord_id",
+                             (hashlib.sha256(ticket.encode()).hexdigest(), int(time.time()))).fetchone()
+        return row["discord_id"] if row is not None and self.approved(row["discord_id"]) else None
+
+    def connect(self):
+        db = sqlite3.connect(self.path)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def identify(self, account: dict, discord_user: dict | None = None) -> dict:
+        identity = str(account["discord_id"])
+        status, role = ("approved", "owner") if identity == self.owner else ("pending", "member")
+        with closing(self.connect()) as db, db:
+            if discord_user is not None:
+                db.execute("""INSERT INTO discord_profiles VALUES (?, ?)
+                    ON CONFLICT(discord_id) DO UPDATE SET avatar = excluded.avatar""",
+                    (identity, discord_user.get("avatar")))
+            db.execute("""INSERT INTO admission VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(discord_id) DO UPDATE SET discord_name = excluded.discord_name""",
+                (identity, account["name"], int(time.time()), status, role))
+            result = dict(db.execute("SELECT * FROM admission WHERE discord_id = ?", (identity,)).fetchone())
+            profile = db.execute("SELECT avatar FROM discord_profiles WHERE discord_id = ?", (identity,)).fetchone()
+            result["avatar"] = profile["avatar"] if profile else None
+            if identity == self.owner:
+                result.update(status="approved", role="owner")
+            return result
+
+    def manage(self, actor: dict, target: str | None = None, action: str = ""):
+        identity = str(actor["discord_id"])
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status, role FROM admission WHERE discord_id = ?", (identity,)).fetchone()
+            owner = identity == self.owner
+            if not owner and (row is None or tuple(row) != ("approved", "admin")):
+                raise PermissionError
+            if target is None:
+                return [dict(item) for item in db.execute("SELECT * FROM admission ORDER BY requested_at, discord_id")]
+            if target == self.owner or target == identity:
+                raise PermissionError
+            player = db.execute("SELECT status, role FROM admission WHERE discord_id = ?", (target,)).fetchone()
+            if player is None:
+                raise LookupError
+            if player["role"] != "member" and not owner:
+                raise PermissionError
+            statuses = {"approve": "approved", "reject": "rejected", "ban": "banned", "reopen": "pending"}
+            if action in statuses:
+                status, role = statuses[action], "member"
+            elif action in ("promote", "demote"):
+                if not owner or player["status"] != "approved":
+                    raise PermissionError
+                status, role = "approved", "admin" if action == "promote" else "member"
+            else:
+                raise ValueError("Unknown admission action")
+            db.execute("UPDATE admission SET status = ?, role = ? WHERE discord_id = ?", (status, role, target))
+            return dict(db.execute("SELECT * FROM admission WHERE discord_id = ?", (target,)).fetchone())

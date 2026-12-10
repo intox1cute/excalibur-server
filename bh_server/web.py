@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
+from threading import Lock
 import time
 import urllib.parse
 
 from . import discord, modshare, patches
+from .access import Access
 from .tournaments import Tournaments
 from .whitelist import Whitelist
 
@@ -20,14 +23,58 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
     secure = "; Secure" if str(cfg.get("public_url", "")).startswith("https://") else ""
     tours = Tournaments.of(social.rooms, store, cfg, log) if social is not None and store is not None else None
     whitelist = Whitelist(cfg)
+    owner = str(cfg.get("shared_access_owner") or "")
+    access = Access(Path(cfg.get("shared_access_db") or "data/access.sqlite"), owner) if owner else None
+    desktop_lock = Lock()
+    desktop_states: dict[str, tuple[str, float]] = {}
+    desktop_tokens: dict[str, tuple[str, float]] = {}
+    avatar_bot_token = str(cfg.get("discord_avatar_bot_token") or "").strip()
+    avatar_interval = max(60, int(cfg.get("discord_avatar_refresh_seconds", 21600)))
+    avatar_checks: dict[str, float] = {}
+    avatar_lock = Lock()
+
+    def refresh_avatar(account, profile):
+        if not avatar_bot_token or profile["status"] != "approved":
+            return profile
+        identity = profile["discord_id"]
+        now = time.monotonic()
+        with avatar_lock:
+            if avatar_checks.get(identity, 0) > now:
+                return profile
+            avatar_checks[identity] = now + avatar_interval
+        try:
+            return access.identify(account, discord.avatar_for_user(identity, avatar_bot_token))
+        except (OSError, ValueError):
+            with avatar_lock:
+                avatar_checks[identity] = now + min(avatar_interval, 15 * 60)
+            return profile
+
+    def purge_desktop(now):
+        for entries in (desktop_states, desktop_tokens):
+            for key in [key for key, (_, until) in entries.items() if until <= now]:
+                del entries[key]
     excalibur = patches.Patches(Path(cfg.get("patch_dir") or Path(__file__).resolve().parent.parent / "data" / "patches"))
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "bh-private-server"
         timeout = 30
 
+        def _allow_auth_transport(self, path: str) -> bool:
+            if (cfg.get("behind_proxy") and secure
+                    and (path.startswith("/api/access/") or path in ("/login", "/callback", "/callback/confirm", "/logout"))
+                    and self.client_address[0] not in ("127.0.0.1", "::1")):
+                self._json(403, {"error": "use the public HTTPS sign-in address"})
+                return False
+            return True
+
         def _form(self) -> dict | None:
-            size = int(self.headers.get("Content-Length", 0) or 0)
+            try:
+                size = int(self.headers.get("Content-Length", 0) or 0)
+            except ValueError:
+                size = -1
+            if size < 0:
+                self._json(400, {"error": "invalid content length"})
+                return None
             if size > MAX_FORM:
                 self._send(413, page("Too large", "<p>That form is too large.</p>"))
                 return None
@@ -49,7 +96,7 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
             self.wfile.write(data)
 
         def _json(self, code: int, obj) -> None:
-            self._send(code, json.dumps(obj), "application/json")
+            self._send(code, json.dumps(obj), "application/json", {"Cache-Control": "no-store"})
 
         def _send_bytes(self, data: bytes, ctype: str) -> None:
             self.send_response(200)
@@ -77,9 +124,71 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
             token = auth[7:] if auth.startswith("Bearer ") else self._cookie("bh_session")
             return store.account_for_token(token) if token else None
 
+        def _access_request(self, path: str, action: bool = False):
+            if access is None or store is None:
+                return self._json(404, {"error": "shared access is disabled"})
+            auth = self.headers.get("Authorization", "")
+            account = store.account_for_token(auth[7:]) if auth.startswith("Bearer ") else None
+            if not account or not account.get("discord_id"):
+                return self._json(401, {"error": "sign in with Discord"})
+            try:
+                if path == "/api/access/game-ticket" and action:
+                    result = {"token": access.issue_ticket(str(account["discord_id"]))}
+                elif action:
+                    body = self._form()
+                    if body is None:
+                        return
+                    target, decision = body.get("discord_id", ""), body.get("action", "")
+                    result = access.manage(account, target, decision)
+                    if decision == "ban" and social is not None:
+                        social.kick(f"d:{target}", "Access to Excalibur has been suspended.")
+                elif path == "/api/access/self":
+                    result = refresh_avatar(account, access.identify(account))
+                elif path == "/api/access/avatar":
+                    profile = access.identify(account)
+                    if profile["status"] != "approved":
+                        raise PermissionError
+                    try:
+                        data = discord.avatar_png(profile["discord_id"], profile["avatar"])
+                    except OSError:
+                        return self._json(502, {"error": "Discord avatar unavailable"})
+                    return self._send_bytes(data, "image/png")
+                else:
+                    result = access.manage(account)
+                    names = store.discord_player_names()
+                    for row in result:
+                        row["game_name"] = names.get(row["discord_id"])
+                return self._json(200, result)
+            except PermissionError:
+                return self._json(403, {"error": "not authorized"})
+            except LookupError:
+                return self._json(404, {"error": "player not found"})
+            except ValueError:
+                return self._json(400, {"error": "invalid admission request"})
+
         def do_GET(self):
             url = urllib.parse.urlparse(self.path)
+            if not self._allow_auth_transport(url.path):
+                return
+            if url.path in ("/api/access/self", "/api/access/players", "/api/access/avatar"):
+                return self._access_request(url.path)
             q = dict(urllib.parse.parse_qsl(url.query))
+            if url.path == "/api/access/login":
+                challenge = q.get("challenge", "")
+                if (access is None or store is None or not cfg.get("discord_client_secret")
+                        or (not secure and not discord.local_only(cfg)) or discord.setup_problem(cfg)):
+                    return self._json(503, {"error": "Discord sign-in is not configured"})
+                if len(challenge) != 64 or any(c not in "0123456789abcdef" for c in challenge):
+                    return self._json(400, {"error": "invalid challenge"})
+                state = "desktop-" + secrets.token_urlsafe(24)
+                with desktop_lock:
+                    now = time.monotonic()
+                    purge_desktop(now)
+                    if len(desktop_states) + len(desktop_tokens) >= MAX_STATES:
+                        return self._json(429, {"error": "try again later"})
+                    desktop_states[state] = (challenge, now + STATE_TTL)
+                to = discord.authorize_url(cfg["discord_client_id"], redirect_uri, state, discord.wants_guilds(cfg))
+                return self._send(302, "", headers={"Location": to})
             if url.path == "/":
                 acc = self._bearer()
                 if not acc:
@@ -107,6 +216,8 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
             if url.path == "/callback" and logins is not None and str(q.get("state", "")).startswith("game-"):
                 return self._game_callback(q)
             if url.path == "/callback":
+                if q.get("state", "").startswith("desktop-"):
+                    return self._desktop_callback(q)
                 if q.get("state") not in states or "code" not in q:
                     return self._send(400, page("Sign-in failed", "<p>That sign-in link is not from this server, or it was used already. <a href='/login'>Try again</a>.</p>"))
                 states.pop(q["state"], None)
@@ -220,8 +331,45 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
                                         "close this tab and go back to the game.</p>"),
                               headers={"Set-Cookie": f"bh_session={token}; HttpOnly; Path=/; SameSite=Lax{secure}"})
 
+        def _desktop_callback(self, q):
+            with desktop_lock:
+                purge_desktop(time.monotonic())
+                request = desktop_states.pop(q["state"], None)
+            if not request or not q.get("code") or access is None:
+                return self._send(400, page("Sign-in expired", "<p>Return to the launcher and try again.</p>"))
+            try:
+                user = self._discord_user(q["code"])
+                account, token = self._sign_in(user)
+                access.identify(account, user)
+            except Exception as e:
+                log(f"desktop sign-in failed: {type(e).__name__}")
+                return self._send(502, page("Sign-in failed", "<p>Return to the launcher and try again.</p>"))
+            with desktop_lock:
+                if len(desktop_tokens) >= MAX_STATES:
+                    desktop_tokens.pop(next(iter(desktop_tokens)))
+                desktop_tokens[request[0]] = (token, time.monotonic() + STATE_TTL)
+            return self._send(200, page("Discord confirmed", "<p>Return to the Excalibur launcher.</p>"))
+
         def do_POST(self):
             url = urllib.parse.urlparse(self.path)
+            if not self._allow_auth_transport(url.path):
+                return
+            if url.path == "/api/access/exchange":
+                if access is None:
+                    return self._json(404, {"error": "shared access is disabled"})
+                body = self._form()
+                if body is None:
+                    return
+                verifier = body.get("verifier", "")
+                if len(verifier) != 64 or any(c not in "0123456789abcdef" for c in verifier):
+                    return self._json(400, {"error": "invalid verifier"})
+                challenge = hashlib.sha256(verifier.encode("ascii")).hexdigest()
+                with desktop_lock:
+                    purge_desktop(time.monotonic())
+                    result = desktop_tokens.pop(challenge, None)
+                return self._json(200, {"token": result[0]}) if result else self._json(202, {"status": "waiting"})
+            if url.path in ("/api/access/players", "/api/access/game-ticket"):
+                return self._access_request(url.path, action=True)
             if url.path == "/callback/confirm" and logins is not None:
                 return self._game_confirm()
             if url.path == "/mods/upload":

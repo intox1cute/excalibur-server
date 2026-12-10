@@ -8,6 +8,7 @@ import threading
 import traceback
 
 from . import tcprtt, tls
+from .access import Access
 from .bits import BitWriter
 from .frame import Decoder, Packet, encode
 from .protocol import KEEPALIVE, Session
@@ -94,6 +95,12 @@ def make_handler(log, on_packet=None, store=None, salt: bytes = b"", rooms: Room
     rooms = rooms if rooms is not None else Rooms()
     live = live if live is not None else set()
     whitelist = Whitelist(cfg or {})
+    access = None
+    if cfg and cfg.get("require_shared_access"):
+        owner = str(cfg.get("shared_access_owner") or "")
+        if not owner or store is None:
+            raise ValueError("Protected gameplay requires shared_access_owner and the shared account store")
+        access = Access(Path(cfg.get("shared_access_db") or "data/access.sqlite"), owner)
     tls_dir = cfg and (cfg.get("game_tls_dir") or cfg.get("tls_dir"))
     tls_context = tls.server_context(Path(tls_dir)) if tls_dir else None
 
@@ -118,7 +125,8 @@ def make_handler(log, on_packet=None, store=None, salt: bytes = b"", rooms: Room
             outbox = Outbox(conn)
             send = outbox.send
 
-            session = Session(send, log, store=store, salt=salt, rooms=rooms, cfg=cfg, logins=logins, whitelist=whitelist)
+            session = Session(send, log, store=store, salt=salt, rooms=rooms, cfg=cfg, logins=logins,
+                              whitelist=whitelist, access=access)
             session.peer_ip = self.client_address[0]
             sock = self.request
             session.rtt = lambda: tcprtt.rtt_ms(sock)
