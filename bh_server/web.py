@@ -24,7 +24,7 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
     tours = Tournaments.of(social.rooms, store, cfg, log) if social is not None and store is not None else None
     whitelist = Whitelist(cfg)
     owner = str(cfg.get("shared_access_owner") or "")
-    access = Access(Path(cfg.get("shared_access_db") or "data/access.sqlite"), owner) if owner else None
+    access = Access(Path(cfg.get("shared_access_db") or "data/access.sqlite"), owner) if owner and not cfg.get("shared_access_url") else None
     desktop_lock = Lock()
     desktop_states: dict[str, tuple[str, float]] = {}
     desktop_tokens: dict[str, tuple[str, float]] = {}
@@ -355,6 +355,20 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
             url = urllib.parse.urlparse(self.path)
             if not self._allow_auth_transport(url.path):
                 return
+            if url.path == "/api/access/region":
+                key = cfg.get("region_access_key") or ""
+                auth = self.headers.get("Authorization", "")
+                if access is None or len(key) < 32 or not secrets.compare_digest(auth.encode(), ("Bearer " + key).encode()):
+                    return self._json(403, {"error": "region access denied"})
+                body = self._form()
+                if body is None:
+                    return
+                if "ticket" in body:
+                    account = access.ticket_account(body["ticket"], store)
+                    if not account:
+                        return self._json(403, {"error": "invalid ticket"})
+                    return self._json(200, {"discord_id": account["discord_id"], "name": account["name"]})
+                return self._json(200, {"role": access.role(body.get("identity", ""))})
             if url.path == "/api/access/exchange":
                 if access is None:
                     return self._json(404, {"error": "shared access is disabled"})

@@ -59,9 +59,14 @@ store and access database. After verifying the launcher sign-in, enable
 `"require_shared_access": true` in that region's server configuration. The
 game server will then reject guests and accept only a valid single-use
 game ticket issued to an approved account. A new game connection after a
-disconnect currently requires a fresh launch from the app. Deploying the
-web and game services on different hosts will require an authenticated
-region-to-authority integration before enabling this gate there.
+disconnect currently requires a fresh launch from the app. For additional regions, set `shared_access_url` to
+`https://auth.excaliburlogin.xyz` in each regional server's local configuration.
+Set `region_access_key` on the authority and regional servers to the same
+random secret (generate it with `python -c "import secrets; print(secrets.token_hex(32))"`).
+Keep this secret in server-local configuration. Restart the affected services.
+The authority consumes each ticket once across all regions and checks the same
+Discord/device binding before issuing it. Regions cache admission for five seconds
+and keep local game accounts and progress.
 
 Before choosing where to run sign-in, check outbound DNS and HTTPS on
 that VPS with `curl --fail --max-time 10 https://discord.com/api/v10/gateway`.

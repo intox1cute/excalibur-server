@@ -328,8 +328,7 @@ class Session:
             if p.type == LINK_TOKEN:
                 if self.account is None:
                     token = BitReader(p.payload).string()
-                    identity = self.access.consume_ticket(token)
-                    self.account = self.store.account_for_discord(identity) if identity else None
+                    self.account = self.access.ticket_account(token, self.store)
                 return
             if p.type not in (HELLO, VERSION, KEEPALIVE, COMPANION):
                 if not self.account or not self.access.approved(str(self.account["discord_id"])):

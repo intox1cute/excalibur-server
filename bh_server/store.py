@@ -195,13 +195,23 @@ class Store:
     def close(self) -> None:
         self.db.close()
 
+    def _upsert_account(self, discord_id, name):
+        now = time.time()
+        self.db.execute("INSERT INTO accounts (discord_id, name, created, last_login) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(discord_id) DO UPDATE SET name = excluded.name, last_login = excluded.last_login",
+                            (discord_id, name, now, now))
+        acc = self.db.execute("SELECT * FROM accounts WHERE discord_id = ?", (discord_id,)).fetchone()
+        return acc
+
+    def regional_account(self, discord_id, name):
+        with self.db:
+            acc = self._upsert_account(discord_id, name)
+        return self.account(acc["id"])
+
     def login(self, discord_id: str, name: str) -> tuple[dict, str]:
         now = time.time()
         with self.db:
-            self.db.execute("INSERT INTO accounts (discord_id, name, created, last_login) VALUES (?, ?, ?, ?) "
-                            "ON CONFLICT(discord_id) DO UPDATE SET name = excluded.name, last_login = excluded.last_login",
-                            (discord_id, name, now, now))
-            acc = self.db.execute("SELECT * FROM accounts WHERE discord_id = ?", (discord_id,)).fetchone()
+            acc = self._upsert_account(discord_id, name)
             token = secrets.token_urlsafe(32)
             self.db.execute("INSERT INTO sessions (token_hash, account_id, created, used) VALUES (?, ?, ?, ?)",
                             (_hash(token), acc["id"], now, now))

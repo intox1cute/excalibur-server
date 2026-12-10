@@ -8,7 +8,7 @@ import threading
 import traceback
 
 from . import tcprtt, tls
-from .access import Access
+from .access import Access, RegionalAccess
 from .bits import BitWriter
 from .frame import Decoder, Packet, encode
 from .protocol import KEEPALIVE, Session
@@ -96,7 +96,11 @@ def make_handler(log, on_packet=None, store=None, salt: bytes = b"", rooms: Room
     live = live if live is not None else set()
     whitelist = Whitelist(cfg or {})
     access = None
-    if cfg and cfg.get("require_shared_access"):
+    if cfg and cfg.get("shared_access_url"):
+        if store is None:
+            raise ValueError("Regional gameplay requires an account store")
+        access = RegionalAccess(cfg["shared_access_url"], cfg.get("region_access_key", ""))
+    elif cfg and cfg.get("require_shared_access"):
         owner = str(cfg.get("shared_access_owner") or "")
         if not owner or store is None:
             raise ValueError("Protected gameplay requires shared_access_owner and the shared account store")

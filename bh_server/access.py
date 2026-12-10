@@ -67,6 +67,10 @@ class Access:
                              (hashlib.sha256(ticket.encode()).hexdigest(), int(time.time()))).fetchone()
         return row["discord_id"] if row is not None and self.approved(row["discord_id"]) else None
 
+    def ticket_account(self, token, store):
+        identity = self.consume_ticket(token)
+        return store.account_for_discord(identity) if identity else None
+
     def connect(self):
         db = sqlite3.connect(self.path)
         db.row_factory = sqlite3.Row
@@ -118,3 +122,46 @@ class Access:
                 raise ValueError("Unknown admission action")
             db.execute("UPDATE admission SET status = ?, role = ? WHERE discord_id = ?", (status, role, target))
             return dict(db.execute("SELECT * FROM admission WHERE discord_id = ?", (target,)).fetchone())
+
+class RegionalAccess:
+    """Consult the central admission service. Positive roles expire after five seconds."""
+
+    def __init__(self, url, key):
+        from urllib.parse import urlsplit
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or len(key) < 32:
+            raise ValueError("Regional admission requires an HTTPS authority and a shared server key")
+        self.url = url.rstrip("/") + "/api/access/region"
+        self.key = key
+        self.roles = {}
+
+    def request(self, **fields):
+        import json
+        import urllib.request
+        from urllib.parse import urlencode
+        req = urllib.request.Request(self.url, data=urlencode(fields).encode(),
+                                     headers={"Authorization": "Bearer " + self.key})
+        try:
+            with urllib.request.urlopen(req, timeout=3) as response:
+                return json.load(response)
+        except (OSError, ValueError):
+            return {}
+
+    def ticket_account(self, token, store):
+        if len(token) != 48 or not token.startswith("game."):
+            return None
+        profile = self.request(ticket=token)
+        if not profile.get("discord_id"):
+            return None
+        return store.regional_account(profile["discord_id"], profile["name"])
+
+    def role(self, identity):
+        now = time.monotonic()
+        role, until = self.roles.get(identity, (None, 0))
+        if now >= until:
+            role = self.request(identity=identity).get("role")
+            self.roles[identity] = (role, now + 5)
+        return role
+
+    def approved(self, identity):
+        return self.role(identity) is not None
