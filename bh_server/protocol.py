@@ -474,6 +474,9 @@ class Session:
                 self.log(f"login accepted: player {uid} {name!r}" + (f", account {self.account['id']}" if self.account else "")
                          + (", companion connection" if self.companion else "") + " (sent 2431)")
                 self.send(feature_flags(self.cfg))
+                owner_diagnostics = bool(self.access and self.account and
+                                         self.access.role(str(self.account["discord_id"])) == "owner")
+                self.send(packet(11289, BitWriter().bool(owner_diagnostics)))
                 if self.cfg.get("web_scheme") == "https":
                     self.send(packet(WEB_SCHEME, BitWriter().string("https")))
                 if getattr(self, "pending_notice", None):

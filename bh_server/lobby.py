@@ -45,7 +45,7 @@ COSMETICS = 11018
 MAX_COSMETICS = 32
 MOD_ITEMS = 11049
 MAX_MOD_ITEMS = 64 * 1024
-ROOM_NET_DEFAULT = {"rollback": True, "delay": 0, "smoothing": True, "smoothing_ms": 100}
+ROOM_NET_DEFAULT = {"rollback": True, "delay": 16, "smoothing": True, "smoothing_ms": 50}
 MATCH_TICK = 2.0
 QUEUE_MIN_WAIT = 3.0
 MATCH_COUNTDOWN = 3.0
@@ -497,14 +497,7 @@ class Lobby:
         elif p.type == MOD_ITEMS:
             self.on_mod_items(r.string())
         elif p.type == ROOM_NET:
-            room = self.rooms.room_of(self.me)
-            if room is None or room.host != self.me or room.started:
-                log(f"room network settings from player {self.me}, not a waiting room's host: ignored")
-                return True
-            room.net = {"rollback": r.bool(), "delay": min(r.uint(), 240), "smoothing": r.bool(),
-                        "smoothing_ms": min(r.uint(), 1000)}
-            n = self.rooms.broadcast(room, room_net_packet(room, announce=True), spectators=False)
-            log(f"room {room.number} network settings {room.net} (11017 to {n})")
+            return True
         elif p.type == LEAVE_MATCH:
             self.leave_match()
         elif p.type == BACK_FROM_SCOREBOARD:
@@ -516,7 +509,7 @@ class Lobby:
                 n = r.uint()
                 candidates = [r.uint() for _ in range(min(n, mappick.MAX_CANDIDATES))]
                 random_tile = r.uint() if r.left() >= 8 else 0
-                flags = start_flags(r)
+                flags = start_flags(r) & ~START_TRAINING
             mine = self.rooms.room_of(self.me)
             if mine is not None and mine.parties:
                 store = getattr(self.session, "store", None)
@@ -625,22 +618,7 @@ class Lobby:
             log(f"TURN address from player {self.me} in room {number}: "
                 + (f"{ip}:{port}" if port else "no allocation (server's relay)") + f" (11029 to {n})")
         elif p.type == P2P_CHOICE:
-            number, want = r.uint(), r.uint() != 0
-            room = self.rooms.room_of(self.me)
-            if room is None or room.number != number or self.me not in room.p2p:
-                log(f"P2P choice from player {self.me} for room {number}, not its started match: ignored")
-                return True
-            mine = room.p2p_choice.setdefault(self.me, {})
-            for pid in room.p2p:
-                if pid != self.me and not self._friends(self.me, pid):
-                    mine[pid] = want
-            both = [pid for pid, w in mine.items() if w and room.p2p_choice.get(pid, {}).get(self.me) is True]
-            n = self.send_peers(room) if both else 0
-            log(f"P2P choice from player {self.me} in room {number}: {'DIRECT' if want else 'relay'}"
-                + (f"; both chose DIRECT with {both} (11012 to {n})" if both else ""))
-            with self.rooms.lock:
-                room.choice_pending.discard(self.me)
-            release_held_start(self.rooms, room, log)
+            return True
         elif p.type == SETTINGS:
             room = self.rooms.room_of(self.me)
             if room is None or room.host != self.me:
@@ -1343,8 +1321,6 @@ class Lobby:
     def send_peers(self, room: Room) -> int:
         cfg = getattr(self.session, "cfg", None) or {}
         relay_port = int(cfg.get("game_port", 0))
-        direct = str(cfg.get("p2p_direct", "friends"))
-        ask = direct == "friends" and bool(cfg.get("p2p_ask", True))
         sent = 0
         for m in list(room.members):
             if m.player_id not in room.p2p or m.send is None:
@@ -1353,27 +1329,17 @@ class Lobby:
             w = BitWriter().uint(relay_port).uint(token >> 32).uint(token & 0xFFFFFFFF)
             others = [(pid, info) for pid, info in room.p2p.items() if pid != m.player_id]
             w.uint(len(others))
-            askable = []
             for pid, info in others:
-                friends = direct == "friends" and self._friends(m.player_id, pid)
-                both = ask and room.p2p_choice.get(m.player_id, {}).get(pid) is True \
-                    and room.p2p_choice.get(pid, {}).get(m.player_id) is True
-                shown = info["addresses"] if direct == "all" or friends or both else []
-                if ask and not friends and pid not in room.p2p_choice.get(m.player_id, {}):
-                    askable.append(pid)
-                w.uint(pid).uint(info["port"]).uint(len(shown))
-                for a in shown:
-                    w.string(a)
-            w.uint(P2P_ASK_MARK | min(len(askable), 0xFF))
-            for pid in askable[:0xFF]:
-                w.uint(pid)
+                addresses = info["addresses"]
+                w.uint(pid).uint(info["port"]).uint(len(addresses))
+                for address in addresses:
+                    w.string(address)
+            w.uint(P2P_ASK_MARK)
             try:
                 m.send(_packet(P2P_PEERS, w))
                 sent += 1
             except OSError:
                 continue
-            if askable:
-                self.hold_start_for(room, m.player_id)
         return sent
 
     def offer_turn(self, room: Room) -> None:
@@ -1567,7 +1533,7 @@ def rematch_begin(rooms: Rooms, session, group: RematchGroup, log, why: str) -> 
 
 
 def room_net_packet(room: Room, announce: bool = False) -> Packet:
-    net = room.net or ROOM_NET_DEFAULT
+    net = ROOM_NET_DEFAULT
     w = BitWriter().uint(room.number).uint(room.host if announce else 0)
     w.bool(net["rollback"]).uint(net["delay"]).bool(net["smoothing"]).uint(net["smoothing_ms"])
     return _packet(ROOM_NET, w)
