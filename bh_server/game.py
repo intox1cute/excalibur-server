@@ -11,7 +11,7 @@ from . import tcprtt, tls
 from .access import Access, RegionalAccess
 from .bits import BitWriter
 from .frame import Decoder, Packet, encode
-from .protocol import KEEPALIVE, Session
+from .protocol import KEEPALIVE, LOGIN, LOGIN_ALT, Session
 from .rooms import Rooms
 from .whitelist import Whitelist
 
@@ -108,6 +108,9 @@ def make_handler(log, on_packet=None, store=None, salt: bytes = b"", rooms: Room
     tls_dir = cfg and (cfg.get("game_tls_dir") or cfg.get("tls_dir"))
     tls_context = tls.server_context(Path(tls_dir)) if tls_dir else None
 
+    player_limit = int((cfg or {}).get("max_online_players", 0))
+    player_slots = threading.BoundedSemaphore(player_limit) if player_limit > 0 else None
+
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
             peer = f"{self.client_address[0]}:{self.client_address[1]}"
@@ -137,6 +140,7 @@ def make_handler(log, on_packet=None, store=None, salt: bytes = b"", rooms: Room
 
             session.close = outbox.close_after_writes
             live.add(send)
+            reserved = False
             try:
                 while True:
                     try:
@@ -157,6 +161,12 @@ def make_handler(log, on_packet=None, store=None, salt: bytes = b"", rooms: Room
                             quiet[p.type] = quiet.get(p.type, 0) + 1
                         else:
                             log(f"packet type {p.type}{extra}, {len(p.payload)} payload bytes (from {peer})")
+                        if (player_slots is not None and not reserved
+                                and p.type in (LOGIN, LOGIN_ALT) and not session.companion):
+                            reserved = player_slots.acquire(blocking=False)
+                            if not reserved:
+                                session.notice("The server is full. Try again when a slot is free.")
+                                return
                         try:
                             session.on_packet(p)
                         except Exception:
@@ -164,6 +174,8 @@ def make_handler(log, on_packet=None, store=None, salt: bytes = b"", rooms: Room
                         if on_packet:
                             on_packet(self, p)
             finally:
+                if reserved:
+                    player_slots.release()
                 live.discard(send)
                 session.closed()
                 outbox.close_after_writes()
