@@ -152,10 +152,24 @@ def check_sign_in(cfg: dict, log) -> str | None:
 def load_config(here: Path = HERE, env=os.environ) -> dict:
     cfg = json.loads((here / "config.json").read_text(encoding="utf-8"))
     local = here / "config.local.json"
+    discord_env = None
     if local.exists():
-        cfg.update(json.loads(local.read_text(encoding="utf-8")))
+        overrides = json.loads(local.read_text(encoding="utf-8"))
+        discord_env = overrides.pop("discord_env_file", None)
+        cfg.update(overrides)
     if env.get("BH_DISCORD_CLIENT_SECRET"):
         cfg["discord_client_secret"] = env["BH_DISCORD_CLIENT_SECRET"]
+    elif discord_env:
+        # Manual launches use the same private file as the service. Never
+        # execute its contents, import other keys or log credential values.
+        path = Path(discord_env)
+        if not path.is_absolute():
+            raise ValueError("discord_env_file must be an absolute path")
+        values = [line.partition("=")[2].strip() for line in path.read_text(encoding="utf-8-sig").splitlines()
+                  if line.startswith("BH_DISCORD_CLIENT_SECRET=")]
+        if len(values) != 1 or not values[0] or not all(c.isascii() and (c.isalnum() or c in "_-") for c in values[0]):
+            raise ValueError("Expected one plain BH_DISCORD_CLIENT_SECRET in discord_env_file")
+        cfg["discord_client_secret"] = values[0]
     if env.get("BH_PUBLIC_URL"):
         cfg["public_url"] = env["BH_PUBLIC_URL"]
     cfg.setdefault("public_url", f"http://localhost:{cfg['web_port']}")
