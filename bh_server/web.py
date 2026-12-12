@@ -27,7 +27,7 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
     access = Access(Path(cfg.get("shared_access_db") or "data/access.sqlite"), owner) if owner and not cfg.get("shared_access_url") else None
     desktop_lock = Lock()
     desktop_states: dict[str, tuple[str, float]] = {}
-    desktop_tokens: dict[str, tuple[str, float]] = {}
+    desktop_tokens: dict[str, tuple[dict, float]] = {}
     avatar_bot_token = str(cfg.get("discord_avatar_bot_token") or "").strip()
     avatar_interval = max(60, int(cfg.get("discord_avatar_refresh_seconds", 21600)))
     avatar_checks: dict[str, float] = {}
@@ -132,7 +132,8 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
             if not account or not account.get("discord_id"):
                 return self._json(401, {"error": "sign in with Discord"})
             try:
-                access.bind_device(str(account["discord_id"]), self.headers.get("X-Excalibur-Device", ""))
+                if not access.device_matches(str(account["discord_id"]), self.headers.get("X-Excalibur-Device", "")):
+                    return self._json(401, {"error": "sign in with Discord"})
                 if path == "/api/access/game-ticket" and action:
                     result = {"token": access.issue_ticket(str(account["discord_id"]))}
                 elif action:
@@ -140,7 +141,15 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
                     if body is None:
                         return
                     target, decision = body.get("discord_id", ""), body.get("action", "")
-                    result = access.manage(account, target, decision)
+                    if decision == "remove_request":
+                        accounts_path = store.db.execute("PRAGMA database_list").fetchone()[2]
+                        with desktop_lock:
+                            result = access.manage(account, target, decision, accounts_path=accounts_path)
+                            for key, (user, _) in list(desktop_tokens.items()):
+                                if str(user["id"]) == target:
+                                    del desktop_tokens[key]
+                    else:
+                        result = access.manage(account, target, decision)
                     if decision == "ban" and social is not None:
                         social.kick(f"d:{target}", "Access to Excalibur has been suspended.")
                 elif path == "/api/access/self":
@@ -340,15 +349,13 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
                 return self._send(400, page("Sign-in expired", "<p>Return to the launcher and try again.</p>"))
             try:
                 user = self._discord_user(q["code"])
-                account, token = self._sign_in(user)
-                access.identify(account, user)
             except Exception as e:
                 log(f"desktop sign-in failed: {type(e).__name__}")
                 return self._send(502, page("Sign-in failed", "<p>Return to the launcher and try again.</p>"))
             with desktop_lock:
                 if len(desktop_tokens) >= MAX_STATES:
                     desktop_tokens.pop(next(iter(desktop_tokens)))
-                desktop_tokens[request[0]] = (token, time.monotonic() + STATE_TTL)
+                desktop_tokens[request[0]] = (user, time.monotonic() + STATE_TTL)
             return self._send(200, page("Discord confirmed", "<p>Return to the Excalibur launcher.</p>"))
 
         def do_POST(self):
@@ -382,13 +389,19 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
                 with desktop_lock:
                     purge_desktop(time.monotonic())
                     result = desktop_tokens.pop(challenge, None)
-                if result:
-                    account = store.account_for_token(result[0])
-                    try:
-                        access.bind_device(str(account["discord_id"]), self.headers.get("X-Excalibur-Device", ""))
-                    except PermissionError:
-                        return self._json(403, {"error": "device binding conflict"})
-                return self._json(200, {"token": result[0]}) if result else self._json(202, {"status": "waiting"})
+                    if result:
+                        user = result[0]
+                        account, token = self._sign_in(user)
+                        try:
+                            access.identify(account, user, device=self.headers.get("X-Excalibur-Device", ""))
+                        except PermissionError:
+                            store.end_session(token)
+                            token = None
+                if not result:
+                    return self._json(202, {"status": "waiting"})
+                if not token:
+                    return self._json(403, {"error": "device binding conflict"})
+                return self._json(200, {"token": token})
             if url.path in ("/api/access/players", "/api/access/game-ticket"):
                 return self._access_request(url.path, action=True)
             if url.path == "/callback/confirm" and logins is not None:

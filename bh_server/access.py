@@ -29,14 +29,11 @@ class Access:
                 discord_id TEXT PRIMARY KEY, device TEXT UNIQUE NOT NULL
             )""")
 
-    def bind_device(self, identity: str, device: str):
-        if len(device) != 64 or any(c not in "0123456789abcdef" for c in device):
-            raise PermissionError
-        with closing(self.connect()) as db, db:
-            db.execute("INSERT OR IGNORE INTO launcher_devices VALUES (?, ?)", (identity, device))
-            if not db.execute("SELECT 1 FROM launcher_devices WHERE discord_id=? AND device=?",
-                              (identity, device)).fetchone():
-                raise PermissionError
+    def device_matches(self, identity: str, device: str) -> bool:
+        # Polling must never recreate a deleted request or reclaim a released device.
+        with closing(self.connect()) as db:
+            return db.execute("SELECT 1 FROM launcher_devices JOIN admission USING(discord_id) "
+                              "WHERE discord_id=? AND device=?", (identity, device)).fetchone() is not None
 
     def approved(self, identity: str) -> bool:
         return self.role(identity) is not None
@@ -76,10 +73,20 @@ class Access:
         db.row_factory = sqlite3.Row
         return db
 
-    def identify(self, account: dict, discord_user: dict | None = None) -> dict:
+    def identify(self, account: dict, discord_user: dict | None = None, *, device: str | None = None) -> dict:
         identity = str(account["discord_id"])
         status, role = ("approved", "owner") if identity == self.owner else ("pending", "member")
         with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if device is not None:
+                if len(device) != 64 or any(c not in "0123456789abcdef" for c in device):
+                    raise PermissionError
+                db.execute("INSERT OR IGNORE INTO launcher_devices VALUES (?, ?)", (identity, device))
+                if not db.execute("SELECT 1 FROM launcher_devices WHERE discord_id=? AND device=?",
+                                  (identity, device)).fetchone():
+                    raise PermissionError
+            elif not db.execute("SELECT 1 FROM admission WHERE discord_id=?", (identity,)).fetchone():
+                raise LookupError
             if discord_user is not None:
                 db.execute("""INSERT INTO discord_profiles VALUES (?, ?)
                     ON CONFLICT(discord_id) DO UPDATE SET avatar = excluded.avatar""",
@@ -94,9 +101,13 @@ class Access:
                 result.update(status="approved", role="owner")
             return result
 
-    def manage(self, actor: dict, target: str | None = None, action: str = ""):
+    def manage(self, actor: dict, target: str | None = None, action: str = "", *, accounts_path: str | None = None):
         identity = str(actor["discord_id"])
         with closing(self.connect()) as db, db:
+            if action == "remove_request":
+                if not accounts_path:
+                    raise ValueError("Session store is required")
+                db.execute("ATTACH DATABASE ? AS auth", (accounts_path,))
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status, role FROM admission WHERE discord_id = ?", (identity,)).fetchone()
             owner = identity == self.owner
@@ -111,6 +122,16 @@ class Access:
                 raise LookupError
             if player["role"] != "member" and not owner:
                 raise PermissionError
+            if action == "remove_request":
+                if tuple(player) != ("pending", "member"):
+                    raise PermissionError
+                db.execute("DELETE FROM auth.sessions WHERE account_id IN "
+                           "(SELECT id FROM auth.accounts WHERE discord_id=?)", (target,))
+                db.execute("DELETE FROM game_tickets WHERE discord_id=?", (target,))
+                db.execute("DELETE FROM launcher_devices WHERE discord_id=?", (target,))
+                db.execute("DELETE FROM discord_profiles WHERE discord_id=?", (target,))
+                db.execute("DELETE FROM admission WHERE discord_id=?", (target,))
+                return {"removed": True}
             statuses = {"approve": "approved", "reject": "rejected", "ban": "banned", "reopen": "pending"}
             if action in statuses:
                 status, role = statuses[action], "member"
