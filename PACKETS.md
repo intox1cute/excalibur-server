@@ -20,7 +20,7 @@ The game keeps up to four connections:
 | Match | UDP (`udpConnection`) | the match itself: inputs, sync and time |
 | Spectate | TCP (`GameCore.var_10051`) | watching a match: opened to the host and port that 2420 gives; carries 10100–10107 and 10200–10202 |
 
-Excalibur's server is the lobby server. Excalibur's matches run P2P between the players (or through the server's relay)
+Excalibur's server is the lobby server. Excalibur's matches run P2P between the players
 with Excalibur's own datagrams, so its server doesn't speak the official match server packets (103xx, 104xx).
 
 ### TCP frame (big-endian)
@@ -6840,24 +6840,23 @@ The client opens its UDP socket for the P2P match and tells the server where it 
 ### 11012 · P2P peers
 Excalibur · server → client · TCP lobby · Excalibur: `lobby.P2P_PEERS`
 
-Tells each player how to reach the other players: the server's UDP relay with a personal relay token, and each other player's port and (when direct connection is allowed) addresses. It ends with the players the client should ask about a direct connection.
+Players receive one another's UDP endpoints, including public IP addresses.
 
 | # | Field | Type | Meaning |
 | --- | --- | --- | --- |
-| 1 | relay port | uint | the server's UDP relay port |
-| 2 | token high | uint | upper 32 bits of this player's relay token |
-| 3 | token low | uint | lower 32 bits of the relay token |
+| 1 | discovery port | uint | registration only |
+| 2 | token high | uint | upper 32 bits of this player's registration token |
+| 3 | token low | uint | lower 32 bits of the registration token |
 | 4 | peer count | uint | number of other players |
 | 4.1 | player id | uint | the other player |
 | 4.2 | port | uint | its UDP port |
-| 4.3 | address count | uint | 0 unless a direct connection is allowed |
+| 4.3 | address count | uint | number of candidate addresses |
 | 4.3.1 | address | string | an IPv4 address, repeated |
-| 5 | ask | uint | `0x100` marker plus the number of ids that follow (optional) |
-| 5.1 | player id | uint | a non-friend to ask "Direct connection?" about, repeated |
+| 5 | ask | uint | legacy marker 0x100, no choices |
 
-**Needs:** 11011 from the players in a started or matched room.
-**Gives:** the client pings peers directly and through the relay, registers with the relay, and may show the "Direct connection?" question (answered with 11025). A found match doesn't start until everyone asked has answered, for 12 seconds at most (`lobby.CHOICE_HOLD`).
-**Excalibur's server:** `bh_server/lobby.py` `Lobby.send_peers` (addresses shown per the `p2p_direct` setting: friends, everyone, or both players chose DIRECT); relay tokens from `bh_server/relay.py` `Tokens.issue`.
+**Needs:** 11011 from players in a started or matched room.
+**Gives:** clients probe each other directly. A new 11012 can announce a mapped UDP port.
+**Excalibur's server:** `bh_server/lobby.py` `announce_peers`.
 
 ### 11013 · Server notice / room mods list
 Excalibur · both · TCP lobby · Excalibur: `clans.POPUP`, `lobby.MODS_LIST`, `protocol.NOTICE`, `rejoin.NOTICE`, `social.NOTICE`
@@ -7108,56 +7107,9 @@ Sets the player's bio text, from Excalibur's profile window.
 **Gives:** the bio shows on the player's server profile.
 **Excalibur's server:** `bh_server/stats.py` `Stats.handle` → `ledger.set_bio`.
 
-### 11027 · TURN offer
-Excalibur · server → client · TCP lobby · Excalibur: `lobby.TURN_OFFER`
+### 11027-11029 - Retired TURN messages
 
-A short-lived TURN login for this match's relay (Cloudflare Realtime TURN). The client allocates a relayed address with it over its P2P UDP socket and reports that address in 11028. Only sent when the server has `"turn": "cloudflare"`; the same login is sent again for each match until it is close to expiry.
-
-| # | Field | Type | Meaning |
-| --- | --- | --- | --- |
-| 1 | room | uint | the started or matched room |
-| 2 | host | string | the TURN server's IPv4 address (the server looks up `turn.cloudflare.com`), or its name when the lookup failed |
-| 3 | port count | uint | number of UDP ports |
-| 3.1 | port | uint | a UDP port to try, in order, repeated |
-| 4 | username | string | TURN username |
-| 5 | credential | string | TURN password |
-| 6 | expires | uint | when the login stops working (Unix seconds) |
-
-**Needs:** 11011 from this player in a started or matched room.
-**Gives:** the client allocates on the TURN server and sends 11028.
-**Excalibur's server:** `bh_server/lobby.py` `Lobby.offer_turn`; logins from `bh_server/turn.py` `Turn.offer`.
-
-### 11028 · TURN address
-Excalibur · client → server · TCP lobby · Excalibur: `lobby.TURN_ADDRESS`
-
-The client's relayed address on the TURN server, or that it couldn't get one.
-
-| # | Field | Type | Meaning |
-| --- | --- | --- | --- |
-| 1 | room | uint | the room from 11027 |
-| 2 | address | string | the relayed IPv4 address (empty with port 0) |
-| 3 | port | uint | the relayed port; 0 when allocation failed |
-
-**Needs:** 11011 from this player in that room; a public IPv4 address.
-**Gives:** an 11029 to every player of the room that has a relayed address.
-**Excalibur's server:** `bh_server/lobby.py` `Lobby.handle` → `rooms.p2p_turn` and `send_turn_peers`.
-
-### 11029 · TURN peers
-Excalibur · server → client · TCP lobby · Excalibur: `lobby.TURN_PEERS`
-
-The other players' relayed addresses. These are the TURN server's addresses, never the players' own, so they go to everyone in the room whatever the `p2p_direct` setting. A pair plays through TURN only when both are listed; a player missing from a newer 11029 has lost its relayed address.
-
-| # | Field | Type | Meaning |
-| --- | --- | --- | --- |
-| 1 | room | uint | the room |
-| 2 | peer count | uint | number of other players with a relayed address |
-| 2.1 | player id | uint | the other player |
-| 2.2 | address | string | its relayed IPv4 address |
-| 2.3 | port | uint | its relayed port |
-
-**Needs:** this player's own 11028 with an address.
-**Gives:** the client sets up TURN permissions and channels for the listed players and pings them through TURN.
-**Excalibur's server:** `bh_server/lobby.py` `Lobby.send_turn_peers`.
+The server ignores legacy TURN addresses and never offers credentials or TURN peers.
 
 ### 11040 · Match report
 Excalibur · client → server · TCP lobby · Excalibur: `stats.REPORT`
@@ -7981,22 +7933,12 @@ mods; `null` when the tag has nothing listed). Optional `message` (what an actio
 
 Excalibur messages outside the 11001–11101 numbers: one more lobby packet, and the datagrams Excalibur's P2P matches and relay use instead of the game's UDP match traffic.
 
-#### 11025 · P2P direct choice
-Excalibur · client → server · TCP lobby · Excalibur: `lobby.P2P_CHOICE`
+#### 11025 - Retired P2P choice
 
-The player's answer to the "Direct connection?" question shown for the non-friends listed at the end of 11012: DIRECT shows the two players each other's IP address and is used only if both choose it; Relay keeps the traffic on the server's relay.
-
-| # | Field | Type | Meaning |
-| --- | --- | --- | --- |
-| 1 | room | uint | the match room |
-| 2 | direct | uint | 1 = DIRECT, 0 = relay |
-
-**Needs:** an 11012 that asked about these players, in that started room.
-**Gives:** the choice is recorded for every non-friend in the room; when both players chose DIRECT the server sends a new 11012 with their addresses.
-**Excalibur's server:** `bh_server/lobby.py` `Lobby.handle`.
+The server ignores legacy choices. Direct UDP is the only supported match transport.
 
 #### P2P match datagrams
-Excalibur · peer ↔ peer · UDP (direct, or wrapped in a relay datagram)
+Excalibur · peer ↔ peer · UDP (direct only)
 
 During a P2P match the players' clients talk over their own UDP socket (port sent in 11011), not the game's UDP connection. These datagrams are plain big-endian bytes, not bit-packed. Every one starts with this header:
 
@@ -8018,20 +7960,8 @@ Bodies by type:
 | 5 MODS | u32 mods fingerprint, u16 n, n × (u16 length + UTF-8 entry) | sent up to 12 times, 250 ms apart, at the start; the receiver logs whether content mods differ |
 | 6 HELLO_BACK | u32 hand-back time ms, u8 n, n × (u32 player id, u32 confirmed time) | sent by a rejoined player once it has rebuilt the match (11083); the others resume sending it inputs from those times |
 
-#### Relay datagrams
-Excalibur · client → server relay · UDP (relay port from 11012) · Excalibur: `relay.REGISTER`, `relay.RELAY`
+#### UDP address registration
 
-When two players can't (or chose not to) talk directly, they send P2P datagrams through the server's UDP relay. Big-endian bytes:
-
-| # | Field | Type | Meaning |
-| --- | --- | --- | --- |
-| 1 | magic | u16 | `0xBF02` |
-| 2 | kind | u8 | `0x11` REGISTER or `0x10` RELAY |
-| 3 | token high | u32 | from 11012 |
-| 4 | token low | u32 | from 11012 |
-| 5 | target | u32 | RELAY only: player id to deliver to |
-| 6 | datagram | rest | RELAY only: a whole P2P match datagram |
-
-REGISTER (and any datagram with a valid token) records the sender's address for its token. RELAY forwards field 6 alone to the target's registered address if both are in the same started room. Datagrams over 1400 bytes, unknown tokens, and traffic over 400 datagrams or 160 000 bytes a second per token are dropped.
-
-**Excalibur's server:** `bh_server/relay.py` `handle` (in-process) or `bh_server/relayproc.py` `Grants.handle` (separate relay process). The separate process is told which tokens are valid over a local TCP control line (`AUTH secret`, then `GRANT token room player`, `REVOKE token`, `CLOSE room`); the game never sees that channel.
+Clients send exactly 11 bytes to the discovery port from 11012 in big-endian order.
+The header is magic 0xBF02 (u16), REGISTER 0x11 (u8) and the player's token (two u32).
+The server ignores legacy RELAY 0x10 and never forwards match datagrams.

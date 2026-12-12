@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from . import backup, bugreports, discord, game, integrity, moderation, modshare, relay, themes, tls, tournaments, turn, web
+from . import backup, bugreports, discord, game, integrity, moderation, modshare, relay, themes, tls, tournaments, web
 from .logins import GameLogins
 from .modshare import ModLibrary
 from .rooms import Rooms
@@ -158,10 +158,6 @@ def load_config(here: Path = HERE, env=os.environ) -> dict:
         cfg["discord_client_secret"] = env["BH_DISCORD_CLIENT_SECRET"]
     if env.get("BH_PUBLIC_URL"):
         cfg["public_url"] = env["BH_PUBLIC_URL"]
-    if env.get("BH_TURN_KEY_ID"):
-        cfg["turn_key_id"] = env["BH_TURN_KEY_ID"]
-    if env.get("BH_TURN_API_TOKEN"):
-        cfg["turn_api_token"] = env["BH_TURN_API_TOKEN"]
     cfg.setdefault("public_url", f"http://localhost:{cfg['web_port']}")
     return cfg
 
@@ -370,9 +366,6 @@ def main() -> int:
     logins = GameLogins()
     rooms = Rooms()
     rooms.library = ModLibrary(data / "mods")
-    rooms.turn = turn.Turn.of(cfg, log)
-    if rooms.turn is not None:
-        log(f"turn: Cloudflare TURN on for P2P matches (credentials last {rooms.turn.ttl} s)")
     social = Social.of(rooms, store, cfg, log)
     Tournaments.of(rooms, store, cfg, log)
     if cfg.get("cups", False):
@@ -380,18 +373,11 @@ def main() -> int:
         CupSets.serve(rooms, store, cfg, log)
     g = game.serve(cfg, log, store=store, salt=salt_file.read_bytes(), logins=logins, rooms=rooms)
     game.start(g)
-    if relay.command(cfg) is None:
-        r = relay.Relay(cfg, rooms, rooms.tokens, log)
-        r.start()
-        relay_where = f"P2P relay on UDP {r.port}"
-        if cfg.get("relay") == "native":
-            log(f"relay_native {cfg.get('relay_native')!r} not found: the relay runs in this process")
-    else:
-        relay.launch(cfg, rooms.tokens, log)
-        relay_where = f"P2P relay process ({cfg.get('relay')}) on UDP {cfg['game_port']}"
+    discovery = relay.Discovery(cfg, rooms, rooms.tokens, log)
+    discovery.start()
     backup.start(cfg, data, log)
     w = web.serve(cfg, store, log, logins=logins, library=rooms.library, social=social)
-    log(f"game connection on {cfg['game_host']}:{cfg['game_port']} ({relay_where}); sign-in page {cfg['public_url']}/"
+    log(f"game connection on {cfg['game_host']}:{cfg['game_port']} (direct only, UDP discovery on {discovery.port}); sign-in page {cfg['public_url']}/"
         + ("" if cfg.get("discord_client_secret") else " (no Discord client secret set: sign-in is off)"))
     print(CONSOLE_HELP, flush=True)
     threading.Thread(target=console, args=(social, log), daemon=True).start()

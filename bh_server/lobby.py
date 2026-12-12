@@ -337,6 +337,42 @@ def assign_teams(room: Room) -> None:
             m.team = 1 if red <= blue else 2
 
 
+def announce_peers(rooms: Rooms, room: Room, discovery_port: int) -> int:
+    # Snapshot under the room lock, then send on the existing game connections.
+    pending = []
+    with rooms.lock:
+        if rooms.by_number.get(room.number) is not room or not (room.started or room.parties):
+            return 0
+        for m in room.members:
+            if m.player_id not in room.p2p or m.send is None:
+                continue
+            token = rooms.tokens.issue(room, m.player_id)
+            w = BitWriter().uint(discovery_port).uint(token >> 32).uint(token & 0xFFFFFFFF)
+            others = [(pid, info) for pid, info in room.p2p.items() if pid != m.player_id]
+            w.uint(len(others))
+            for pid, info in others:
+                addresses = info["addresses"]
+                port = info["port"]
+                mapped = rooms.tokens.address_of(room, pid)
+                # A router can remap the UDP port. Keep LAN candidates for peers behind the same NAT.
+                if (mapped and mapped[0] in addresses and mapped[1] != port
+                        and mapped[0] not in room.p2p[m.player_id]["addresses"]):
+                    addresses, port = [mapped[0]], mapped[1]
+                w.uint(pid).uint(port).uint(len(addresses))
+                for address in addresses:
+                    w.string(address)
+            w.uint(P2P_ASK_MARK)
+            pending.append((m.send, _packet(P2P_PEERS, w)))
+    sent = 0
+    for send, packet in pending:
+        try:
+            send(packet)
+            sent += 1
+        except OSError:
+            continue
+    return sent
+
+
 class Lobby:
 
     def __init__(self, session, rooms: Rooms) -> None:
@@ -600,24 +636,8 @@ class Lobby:
                 return True
             n = self.send_peers(room)
             log(f"P2P hello from player {self.me} in room {room.number}: UDP {port}, {addresses} (11012 to {n})")
-            self.offer_turn(room)
-        elif p.type == TURN_ADDRESS:
-            number, ip, port = r.uint(), r.string(), r.uint()
-            room = self.rooms.room_of(self.me)
-            if room is None or room.number != number or self.me not in room.p2p:
-                log(f"TURN address from player {self.me} for room {number}, not its started match: ignored")
-                return True
-            if port != 0 and (port > 0xFFFF or not is_public_ipv4(ip)):
-                log(f"TURN address from player {self.me} in room {number}: {ip!r} port {port} isn't a public IPv4 "
-                    "address: ignored")
-                return True
-            known = self.rooms.p2p_turn(room, self.me, (ip, port) if port else None)
-            if known is None:
-                return True
-            n = self.send_turn_peers(room, known)
-            log(f"TURN address from player {self.me} in room {number}: "
-                + (f"{ip}:{port}" if port else "no allocation (server's relay)") + f" (11029 to {n})")
-        elif p.type == P2P_CHOICE:
+        elif p.type in (TURN_ADDRESS, P2P_CHOICE):
+            # Older clients may still advertise a TURN allocation. Never share it.
             return True
         elif p.type == SETTINGS:
             room = self.rooms.room_of(self.me)
@@ -1320,61 +1340,7 @@ class Lobby:
 
     def send_peers(self, room: Room) -> int:
         cfg = getattr(self.session, "cfg", None) or {}
-        relay_port = int(cfg.get("game_port", 0))
-        sent = 0
-        for m in list(room.members):
-            if m.player_id not in room.p2p or m.send is None:
-                continue
-            token = self.rooms.tokens.issue(room, m.player_id)
-            w = BitWriter().uint(relay_port).uint(token >> 32).uint(token & 0xFFFFFFFF)
-            others = [(pid, info) for pid, info in room.p2p.items() if pid != m.player_id]
-            w.uint(len(others))
-            for pid, info in others:
-                addresses = info["addresses"]
-                w.uint(pid).uint(info["port"]).uint(len(addresses))
-                for address in addresses:
-                    w.string(address)
-            w.uint(P2P_ASK_MARK)
-            try:
-                m.send(_packet(P2P_PEERS, w))
-                sent += 1
-            except OSError:
-                continue
-        return sent
-
-    def offer_turn(self, room: Room) -> None:
-        turn = self.rooms.turn
-        if turn is None:
-            return
-        send, number = self.session.send, room.number
-
-        def done(c) -> None:
-            w = BitWriter().uint(number).string(c.host).uint(len(c.ports))
-            for port in c.ports:
-                w.uint(port)
-            w.string(c.username).string(c.credential).uint(c.expires)
-            try:
-                send(_packet(TURN_OFFER, w))
-            except OSError:
-                pass
-
-        turn.offer(self.me, done)
-
-    def send_turn_peers(self, room: Room, known: dict[int, tuple[str, int]]) -> int:
-        sent = 0
-        for m in list(room.members):
-            if m.player_id not in known or m.send is None:
-                continue
-            others = [(pid, a) for pid, a in known.items() if pid != m.player_id]
-            w = BitWriter().uint(room.number).uint(len(others))
-            for pid, (ip, port) in others:
-                w.uint(pid).string(ip).uint(port)
-            try:
-                m.send(_packet(TURN_PEERS, w))
-                sent += 1
-            except OSError:
-                continue
-        return sent
+        return announce_peers(self.rooms, room, int(cfg.get("game_port", 0)))
 
     def hold_start_for(self, room: Room, player_id: int) -> None:
         with self.rooms.lock:
