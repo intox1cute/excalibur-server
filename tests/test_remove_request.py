@@ -30,10 +30,11 @@ class RequestRemoval(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.owner = self.login("100", "a")
 
-    def request(self, path, client=("", "a"), expected=200, **form):
+    def request(self, path, client=("", "a"), expected=200, *, version=None, **form):
         conn = HTTPConnection(*self.address, timeout=4)
         try:
             conn.request("POST" if form else "GET", path, urlencode(form), {
+                **({"X-Excalibur-Version": version} if version else {}),
                 "X-Excalibur-Device": client[1] * 64, "Authorization": "Bearer " + client[0],
                 "Content-Type": "application/x-www-form-urlencoded"})
             response = conn.getresponse()
@@ -60,6 +61,32 @@ class RequestRemoval(unittest.TestCase):
 
     def manage(self, action, expected=200, actor=None, target="200"):
         return self.request("/api/access/players", actor or self.owner, expected, action=action, discord_id=target)
+
+    def test_launcher_required_for_all_roles(self):
+        member = self.login("200", "b")
+        admin = self.login("300", "c")
+        self.manage("approve")
+        self.manage("approve", target="300")
+        self.manage("promote", target="300")
+        with patch.object(web.urllib.request, "urlopen", side_effect=TimeoutError):
+            for client in (self.owner, member, admin):
+                self.request("/api/access/self", client)
+                for version in (None, "20261212-0540cfbcb1", "invalid"):
+                    self.request("/api/access/game-ticket", client, 426, version=version, post="1")
+                ticket = self.request("/api/access/game-ticket", client, version=web.LauncherGate.minimum, post="1")
+                self.assertTrue(ticket["token"])
+
+    def test_new_release_replaces_cached_minimum(self):
+        gate = web.LauncherGate()
+        newer = "20261212-07abcdef01"
+        with patch.object(web.urllib.request, "urlopen") as get:
+            get.return_value.__enter__.return_value.read.return_value = json.dumps(dict(product="app", release=newer))
+            self.assertFalse(gate.accepts(gate.minimum))
+            self.assertTrue(gate.accepts(newer))
+            self.assertEqual(get.call_count, 1)
+            gate.next_check = 0
+            get.side_effect = TimeoutError
+            self.assertFalse(gate.accepts(gate.minimum))
 
     def test_replace_discord(self):
         old = self.login("200", "b")

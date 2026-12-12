@@ -5,11 +5,13 @@ import hashlib
 import http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 from pathlib import Path
 import secrets
 from threading import Lock
 import time
 import urllib.parse
+import urllib.request
 
 from . import discord, modshare, patches
 from .access import Access
@@ -17,7 +19,36 @@ from .tournaments import Tournaments
 from .whitelist import Whitelist
 
 
+class LauncherGate:
+    """Keep the last confirmed release if GitHub is temporarily unavailable."""
+    minimum = "20261212-06a0b65380"
+    manifest = "https://github.com/intox1cute/excalibur-app/releases/latest/download/app.json"
+
+    def __init__(self):
+        self.required = self.minimum
+        self.next_check = 0.0
+        self.lock = Lock()
+
+    def accepts(self, version):
+        if not re.fullmatch(r"[0-9]{8}-[0-9]{2}[0-9a-f]{8}", version) or version < self.minimum:
+            return False
+        with self.lock:
+            if time.monotonic() >= self.next_check:
+                self.next_check = time.monotonic() + 15
+                try:
+                    with urllib.request.urlopen(self.manifest, timeout=2) as response:
+                        data = json.loads(response.read(8192))
+                    if isinstance(data, dict) and data.get("product") == "app":
+                        latest = str(data.get("release"))
+                        if re.fullmatch(r"[0-9]{8}-[0-9]{2}[0-9a-f]{8}", latest):
+                            self.required = max(self.required, latest)
+                except (OSError, ValueError, http.client.HTTPException):
+                    pass
+            return version >= self.required
+
+
 def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, social=None):
+    launcher = LauncherGate()
     states: dict[str, float] = {}
     redirect_uri = discord.redirect_uri(cfg)
     secure = "; Secure" if str(cfg.get("public_url", "")).startswith("https://") else ""
@@ -135,6 +166,8 @@ def make_handler(cfg: dict, store, log, opener=None, logins=None, library=None, 
                 if not access.device_matches(str(account["discord_id"]), self.headers.get("X-Excalibur-Device", "")):
                     return self._json(401, {"error": "sign in with Discord"})
                 if path == "/api/access/game-ticket" and action:
+                    if not launcher.accepts(self.headers.get("X-Excalibur-Version", "")):
+                        return self._json(426, {"error": "launcher update required", "minimum": launcher.required})
                     result = {"token": access.issue_ticket(str(account["discord_id"]))}
                 elif action:
                     body = self._form()
