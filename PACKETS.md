@@ -6841,6 +6841,9 @@ The client opens its UDP socket for the P2P match and tells the server where it 
 Excalibur · server → client · TCP lobby · Excalibur: `lobby.P2P_PEERS`
 
 Players receive one another's UDP endpoints, including public IP addresses.
+Clients set bit 16 of the 11011 port field to accept multiple records per peer. For those clients
+the count in 11012 counts routes. A second port for the same player supplements the first one.
+The client verifies the source endpoint of incoming probes with a reverse ping before using it.
 
 | # | Field | Type | Meaning |
 | --- | --- | --- | --- |

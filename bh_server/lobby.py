@@ -35,6 +35,7 @@ def start_flags(r: BitReader) -> int:
 
 SPECTATE = 11006
 P2P_HELLO, P2P_PEERS = 11011, 11012
+MULTI_PORT = 1 << 16  # 11011 capability, low 16 bits are still the port
 P2P_CHOICE, P2P_ASK_MARK = 11025, 0x100
 TURN_OFFER, TURN_ADDRESS, TURN_PEERS = 11027, 11028, 11029
 MODS_LIST, START_REFUSED = 11013, 11014
@@ -348,16 +349,22 @@ def announce_peers(rooms: Rooms, room: Room, discovery_port: int) -> int:
                 continue
             token = rooms.tokens.issue(room, m.player_id)
             w = BitWriter().uint(discovery_port).uint(token >> 32).uint(token & 0xFFFFFFFF)
-            others = [(pid, info) for pid, info in room.p2p.items() if pid != m.player_id]
-            w.uint(len(others))
-            for pid, info in others:
-                addresses = info["addresses"]
-                port = info["port"]
+            viewer = room.p2p[m.player_id]
+            routes = []
+            for pid, info in room.p2p.items():
+                if pid == m.player_id:
+                    continue
                 mapped = rooms.tokens.address_of(room, pid)
-                # A router can remap the UDP port. Keep LAN candidates for peers behind the same NAT.
-                if (mapped and mapped[0] in addresses and mapped[1] != port
-                        and mapped[0] not in room.p2p[m.player_id]["addresses"]):
-                    addresses, port = [mapped[0]], mapped[1]
+                # Never expose an unannounced IP (e.g. a split-tunnel VPN).
+                if mapped and mapped[0] in info["addresses"] and mapped[1] != info["port"]:
+                    if viewer.get("multi_port"):
+                        routes.append((pid, mapped[1], [mapped[0]]))
+                    elif mapped[0] not in viewer["addresses"]:
+                        routes.append((pid, mapped[1], [mapped[0]]))
+                        continue
+                routes.append((pid, info["port"], info["addresses"]))
+            w.uint(len(routes))
+            for pid, port, addresses in routes:
                 w.uint(pid).uint(port).uint(len(addresses))
                 for address in addresses:
                     w.string(address)
@@ -630,7 +637,7 @@ class Lobby:
             seen = getattr(self.session, "peer_ip", None)
             if seen and is_ipv4(seen) and not seen.startswith("127.") and seen not in addresses:
                 addresses.append(seen)
-            room = self.rooms.p2p_hello(self.me, port & 0xFFFF, addresses)
+            room = self.rooms.p2p_hello(self.me, port & 0xFFFF, addresses, multi_port=bool(port & MULTI_PORT))
             if room is None:
                 log(f"P2P hello from player {self.me} outside a started room: ignored")
                 return True

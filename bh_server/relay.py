@@ -110,7 +110,7 @@ def split(data: bytes) -> tuple[int, int] | None:
     return (kind, (hi << 32) | lo) if magic == MAGIC else None
 
 
-def handle(data: bytes, addr: tuple[str, int], tokens: Tokens, rooms, port: int, limiter: Limiter) -> None:
+def handle(data: bytes, addr: tuple[str, int], tokens: Tokens, rooms, port: int, limiter: Limiter, log=None) -> None:
     # No forwarding callback or payloads. Only the fixed-length UDP registration is accepted.
     if len(data) != HEADER.size:
         return
@@ -123,8 +123,14 @@ def handle(data: bytes, addr: tuple[str, int], tokens: Tokens, rooms, port: int,
     room, sender = who
     with rooms.lock:
         info = room.p2p.get(sender)
-        if not info or addr[0] not in info["addresses"] or addr[1] == info["port"]:
+        if not info:
             return
+        known = addr[0] in info["addresses"]
+        remapped = addr[1] != info["port"]
+    if log:
+        log(f"UDP discovery room {room.number} player {sender}: announced_ip={known}, remapped={remapped}")
+    if not known or not remapped:
+        return
     from .lobby import announce_peers
     announce_peers(rooms, room, port)
 
@@ -156,7 +162,7 @@ class Discovery:
             except OSError:
                 return
             try:
-                handle(data, addr, self.tokens, self.rooms, self.port, self.limiter)
+                handle(data, addr, self.tokens, self.rooms, self.port, self.limiter, self.log)
             except OSError:
                 pass
 

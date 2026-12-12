@@ -413,13 +413,13 @@ class Rooms:
         with self.lock:
             return [r for r in self.by_number.values() if r.searching and not r.started and not r.parties]
 
-    def p2p_hello(self, player_id: int, port: int, addresses: list[str]) -> Room | None:
+    def p2p_hello(self, player_id: int, port: int, addresses: list[str], *, multi_port: bool = False) -> Room | None:
         with self.lock:
             number = self.of_player.get(player_id)
             room = self.by_number.get(number) if number is not None else None
             if room is None or not (room.started or room.parties) or player_id not in room.ids():
                 return None
-            entry = {"port": port, "addresses": addresses}
+            entry = {"port": port, "addresses": addresses, "multi_port": multi_port}
             if room.p2p.get(player_id, {}).get("turn"):
                 entry["turn"] = room.p2p[player_id]["turn"]
             room.p2p[player_id] = entry

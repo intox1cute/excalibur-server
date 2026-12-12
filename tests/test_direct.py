@@ -48,6 +48,30 @@ class DirectOnly(unittest.TestCase):
         self.assertEqual(self.endpoint(2)[1], ("192.0.2.1", 5123))
         self.assertEqual(len(self.boxes[2]), 2)
 
+    def test_keep_both_ports_and_legacy_compatibility(self):
+        self.hello(1, "192.0.2.1", 4123)
+        self.hello(2, "192.0.2.2", 4321 | lobby.MULTI_PORT)
+        data, _ = self.endpoint(1)
+        relay.handle(data, ("192.0.2.1", 5123), self.rooms.tokens, self.rooms,
+                     self.service.port, self.service.limiter)
+        r = BitReader(self.boxes[2][-1].payload)
+        for _ in range(3):
+            r.uint()
+        self.assertEqual(r.uint(), 2)
+        for port in (5123, 4123):
+            self.assertEqual((r.uint(), r.uint(), r.uint(), r.string()), (1, port, 1, "192.0.2.1"))
+        self.assertEqual(r.uint(), lobby.P2P_ASK_MARK)
+        self.assertEqual(self.endpoint(1)[1], ("192.0.2.2", 4321))
+
+    def test_unannounced_ip_not_disclosed(self):
+        self.hello(1, "192.0.2.1", 4123)
+        self.hello(2, "192.0.2.2", 4321 | lobby.MULTI_PORT)
+        data, _ = self.endpoint(1)
+        relay.handle(data, ("192.0.2.3", 5123), self.rooms.tokens, self.rooms,
+                     self.service.port, self.service.limiter)
+        lobby.announce_peers(self.rooms, self.room, self.service.port)
+        self.assertEqual(self.endpoint(2)[1], ("192.0.2.1", 4123))
+
     def test_direct_only(self):
         dst = ("127.0.0.1", self.service.port)
         self.service.start()
